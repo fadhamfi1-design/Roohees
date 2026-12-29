@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ml">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="theme-color" content="#8e3b5a">
+<title>Roohees</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font-family: system-ui, sans-serif; background: #fbf4f6; color: #222; }
+  [hidden] { display: none !important; }
+  #login { max-width: 340px; margin: 0 auto; padding: 60px 20px; display: flex; flex-direction: column; gap: 12px; }
+  h1 { color: #8e3b5a; text-align: center; }
+  input, button { font-size: 16px; padding: 12px; border-radius: 22px; border: 1px solid #d9c3cb; }
+  button { background: #8e3b5a; color: #fff; border: 0; }
+  #error { color: #b00020; text-align: center; min-height: 1.2em; }
+  #chat { display: flex; flex-direction: column; height: 100dvh; }
+  header { background: #8e3b5a; color: #fff; padding: 14px 16px; display: flex; justify-content: space-between; align-items: center; }
+  header button { border: 1px solid #fff; padding: 6px 12px; font-size: 14px; }
+  #list { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .msg { max-width: 80%; padding: 8px 12px; border-radius: 16px; background: #fff; align-self: flex-start; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg.me { background: #f4cfdc; align-self: flex-end; }
+  .time { display: block; font-size: 11px; color: #777; text-align: right; }
+  form#send { display: flex; gap: 8px; padding: 8px; }
+  #text { flex: 1; min-width: 0; }
+</style>
+</head>
+<body>
+
+<form id="login">
+  <h1>Roohees ❤️</h1>
+  <input id="email" type="email" placeholder="Email" autocomplete="username" required>
+  <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+  <button>Login</button>
+  <div id="error"></div>
+</form>
+
+<div id="chat" hidden>
+  <header><strong>Roohees ❤️</strong><button id="logout" type="button">Logout</button></header>
+  <div id="list"></div>
+  <form id="send">
+    <input id="text" placeholder="Message" autocomplete="off" maxlength="2000">
+    <button>Send</button>
+  </form>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js";
+import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+  from "https://www.gstatic.com/firebasejs/12.0.0/firebase-auth.js";
+import { getFirestore, collection, addDoc, query, orderBy, limitToLast, onSnapshot, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
+
+const app = initializeApp({
+  apiKey: "AIzaSyDAX59eTCPcLD4XcJqSwwf4-WbofC0JpEk",
+  authDomain: "roohees-6056d.firebaseapp.com",
+  projectId: "roohees-6056d",
+  storageBucket: "roohees-6056d.firebasestorage.app",
+  messagingSenderId: "918686935030",
+  appId: "1:918686935030:web:e47e728a6774655b5709d7"
+});
+const auth = getAuth(app);
+const db = getFirestore(app);
+const $ = id => document.getElementById(id);
+let stop = null;
+
+$("login").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("error").textContent = "";
+  try {
+    await signInWithEmailAndPassword(auth, $("email").value.trim(), $("password").value);
+    $("password").value = "";
+  } catch (err) {
+    $("error").textContent = "Login ആയില്ല: " + err.code;
+  }
+});
+
+$("logout").addEventListener("click", () => signOut(auth));
+
+onAuthStateChanged(auth, user => {
+  $("login").hidden = !!user;
+  $("chat").hidden = !user;
+  if (stop) { stop(); stop = null; }
+  $("list").replaceChildren();
+  if (!user) return;
+
+  const q = query(collection(db, "messages"), orderBy("createdAt"), limitToLast(200));
+  stop = onSnapshot(q, snap => {
+    $("list").replaceChildren(...snap.docs.map(d => {
+      const m = d.data({ serverTimestamps: "estimate" });
+      const div = document.createElement("div");
+      div.className = m.uid === user.uid ? "msg me" : "msg";
+      div.textContent = m.text;
+      const time = document.createElement("span");
+      time.className = "time";
+      time.textContent = m.createdAt.toDate().toLocaleString("en-IN",
+        { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+      div.append(time);
+      return div;
+    }));
+    $("list").scrollTop = $("list").scrollHeight;
+  }, err => alert("Message കിട്ടുന്നില്ല: " + err.code));
+});
+
+$("send").addEventListener("submit", async e => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) return;
+  $("text").value = "";
+  $("text").focus();
+  try {
+    await addDoc(collection(db, "messages"),
+      { text, uid: auth.currentUser.uid, createdAt: serverTimestamp() });
+  } catch (err) {
+    $("text").value = text;
+    alert("അയക്കാൻ പറ്റിയില്ല: " + err.code);
+  }
+});
+</script>
+</body>
+</html>
