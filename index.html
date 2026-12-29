@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <meta name="theme-color" content="#8e3b5a">
 <title>Roohees</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
@@ -16,14 +18,18 @@
   button { background: #8e3b5a; color: #fff; border: 0; }
   #error { color: #b00020; text-align: center; min-height: 1.2em; }
   #chat { display: flex; flex-direction: column; height: 100dvh; }
-  header { background: #8e3b5a; color: #fff; padding: 14px 16px; display: flex; justify-content: space-between; align-items: center; }
+  header { background: linear-gradient(135deg, #8e3b5a, #d1607f); color: #fff; padding: 14px 16px; display: flex; justify-content: space-between; align-items: center; }
   header button { border: 1px solid #fff; padding: 6px 12px; font-size: 14px; }
-  #list { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+  #list { background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Cpath d='M30 38l-9-9a6 6 0 019-8 6 6 0 019 8z' fill='%238e3b5a' fill-opacity='.08'/%3E%3C/svg%3E"); flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
   .msg { max-width: 80%; padding: 8px 12px; border-radius: 16px; background: #fff; align-self: flex-start; white-space: pre-wrap; overflow-wrap: anywhere; }
   .msg.me { background: #f4cfdc; align-self: flex-end; }
   .time { display: block; font-size: 11px; color: #777; text-align: right; }
   form#send { display: flex; gap: 8px; padding: 8px; }
   #text { flex: 1; min-width: 0; }
+  .msg { box-shadow: 0 1px 2px #0002; }
+  .msg img { display: block; max-width: 100%; max-height: 320px; border-radius: 12px; }
+  .seen { color: #1976d2; font-weight: bold; }
+  #pick { padding: 12px 14px; }
 </style>
 </head>
 <body>
@@ -40,6 +46,8 @@
   <header><strong>Roohees ❤️</strong><button id="logout" type="button">Logout</button></header>
   <div id="list"></div>
   <form id="send">
+    <button id="pick" type="button" aria-label="Photo">📷</button>
+    <input id="file" type="file" accept="image/*" hidden>
     <input id="text" placeholder="Message" autocomplete="off" maxlength="2000">
     <button>Send</button>
   </form>
@@ -49,7 +57,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
   from "https://www.gstatic.com/firebasejs/12.0.0/firebase-auth.js";
-import { getFirestore, collection, addDoc, query, orderBy, limitToLast, onSnapshot, serverTimestamp }
+import { initializeFirestore, persistentLocalCache, doc, setDoc, collection, addDoc, query, orderBy, limitToLast, onSnapshot, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
 
 const app = initializeApp({
@@ -61,9 +69,10 @@ const app = initializeApp({
   appId: "1:918686935030:web:e47e728a6774655b5709d7"
 });
 const auth = getAuth(app);
-const db = getFirestore(app);
+const db = initializeFirestore(app, { localCache: persistentLocalCache() });
 const $ = id => document.getElementById(id);
-let stop = null;
+let stops = [];
+let refresh = () => {};
 
 $("login").addEventListener("submit", async e => {
   e.preventDefault();
@@ -81,26 +90,100 @@ $("logout").addEventListener("click", () => signOut(auth));
 onAuthStateChanged(auth, user => {
   $("login").hidden = !!user;
   $("chat").hidden = !user;
-  if (stop) { stop(); stop = null; }
+  stops.forEach(f => f());
+  stops = [];
+  refresh = () => {};
   $("list").replaceChildren();
   if (!user) return;
 
-  const q = query(collection(db, "messages"), orderBy("createdAt"), limitToLast(200));
-  stop = onSnapshot(q, snap => {
-    $("list").replaceChildren(...snap.docs.map(d => {
+  let docs = [], otherSeen = 0, marked = 0;
+
+  // അവർ അയച്ച ഏറ്റവും പുതിയ message കണ്ടു എന്ന് രേഖപ്പെടുത്തുന്നു
+  const markSeen = () => {
+    if (document.visibilityState !== "visible") return;
+    const last = docs.map(d => d.data()).filter(m => m.uid !== user.uid && m.createdAt).pop();
+    if (last && last.createdAt.toMillis() > marked) {
+      marked = last.createdAt.toMillis();
+      setDoc(doc(db, "seen", user.uid), { at: last.createdAt }).catch(console.error);
+    }
+  };
+
+  const draw = () => {
+    const list = $("list");
+    const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    const first = !list.children.length;
+    list.replaceChildren(...docs.map(d => {
       const m = d.data({ serverTimestamps: "estimate" });
+      const mine = m.uid === user.uid;
       const div = document.createElement("div");
-      div.className = m.uid === user.uid ? "msg me" : "msg";
-      div.textContent = m.text;
+      div.className = mine ? "msg me" : "msg";
+      if (m.img) {
+        const img = document.createElement("img");
+        img.src = m.img;
+        img.onload = () => { if (first || atBottom) list.scrollTop = list.scrollHeight; };
+        div.append(img);
+      } else {
+        div.textContent = m.text;
+      }
       const time = document.createElement("span");
       time.className = "time";
       time.textContent = m.createdAt.toDate().toLocaleString("en-IN",
         { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+      if (mine) {
+        const tick = document.createElement("span");
+        const pending = d.metadata.hasPendingWrites;
+        const seen = !pending && m.createdAt.toMillis() <= otherSeen;
+        tick.textContent = pending ? " 🕓" : seen ? " ✓✓" : " ✓";
+        if (seen) tick.className = "seen";
+        time.append(tick);
+      }
       div.append(time);
       return div;
     }));
+    if (first || atBottom) list.scrollTop = list.scrollHeight;
+  };
+
+  const q = query(collection(db, "messages"), orderBy("createdAt"), limitToLast(100));
+  stops.push(onSnapshot(q, { includeMetadataChanges: true }, snap => {
+    docs = snap.docs;
+    draw();
+    markSeen();
+  }, err => alert("Message കിട്ടുന്നില്ല: " + err.code)));
+
+  stops.push(onSnapshot(collection(db, "seen"), snap => {
+    snap.forEach(d => { if (d.id !== user.uid) otherSeen = d.data().at.toMillis(); });
+    draw();
+  }, err => alert("Seen tick കിട്ടുന്നില്ല: " + err.code)));
+
+  refresh = markSeen;
+});
+
+document.addEventListener("visibilitychange", () => refresh());
+
+// Photo ചെറുതാക്കി അയക്കുന്നു
+$("pick").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", async () => {
+  const file = $("file").files[0];
+  $("file").value = "";
+  if (!file) return;
+  try {
+    const bmp = await createImageBitmap(file);
+    const canvas = document.createElement("canvas");
+    let size = 1280, data;
+    do {
+      const scale = Math.min(1, size / Math.max(bmp.width, bmp.height));
+      canvas.width = Math.round(bmp.width * scale);
+      canvas.height = Math.round(bmp.height * scale);
+      canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      data = canvas.toDataURL("image/jpeg", 0.7);
+      size *= 0.8;
+    } while (data.length > 500000);
     $("list").scrollTop = $("list").scrollHeight;
-  }, err => alert("Message കിട്ടുന്നില്ല: " + err.code));
+    await addDoc(collection(db, "messages"),
+      { img: data, uid: auth.currentUser.uid, createdAt: serverTimestamp() });
+  } catch (err) {
+    alert("Photo അയക്കാൻ പറ്റിയില്ല: " + (err.code || err.message));
+  }
 });
 
 $("send").addEventListener("submit", async e => {
@@ -109,6 +192,7 @@ $("send").addEventListener("submit", async e => {
   if (!text) return;
   $("text").value = "";
   $("text").focus();
+  $("list").scrollTop = $("list").scrollHeight;
   try {
     await addDoc(collection(db, "messages"),
       { text, uid: auth.currentUser.uid, createdAt: serverTimestamp() });
