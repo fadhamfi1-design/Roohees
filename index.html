@@ -26,6 +26,14 @@
   .time { display: block; font-size: 11px; color: #777; text-align: right; }
   form#send { display: flex; gap: 8px; padding: 8px; }
   #text { flex: 1; min-width: 0; }
+  #call { position: fixed; inset: 0; z-index: 5; background: #2b0f1b; color: #fff; display: flex; flex-direction: column; }
+  #remote { flex: 1; min-height: 0; width: 100%; object-fit: contain; }
+  #local { position: absolute; top: 56px; right: 12px; width: 100px; border-radius: 12px; transform: scaleX(-1); }
+  #call.voice #remote, #call.voice #local { opacity: 0; }
+  #status { text-align: center; padding: 16px; font-size: 18px; }
+  #buttons { display: flex; justify-content: center; gap: 16px; padding: 24px; }
+  #hang { background: #d32f2f; }
+  #accept { background: #2e7d32; }
   .msg { box-shadow: 0 1px 2px #0002; }
   .msg img { display: block; max-width: 100%; max-height: 320px; border-radius: 12px; }
   .seen { color: #1976d2; font-weight: bold; }
@@ -43,7 +51,10 @@
 </form>
 
 <div id="chat" hidden>
-  <header><strong>Roohees ❤️</strong><button id="logout" type="button">Logout</button></header>
+  <header><strong>Roohees ❤️</strong><span>
+    <button id="voice" type="button" aria-label="Voice call">📞</button>
+    <button id="video" type="button" aria-label="Video call">🎥</button>
+    <button id="logout" type="button">Logout</button></span></header>
   <div id="list"></div>
   <form id="send">
     <button id="pick" type="button" aria-label="Photo">📷</button>
@@ -53,11 +64,22 @@
   </form>
 </div>
 
+<div id="call" class="voice" hidden>
+  <div id="status"></div>
+  <video id="remote" autoplay playsinline></video>
+  <video id="local" autoplay playsinline muted></video>
+  <div id="buttons">
+    <button id="accept" type="button">Answer</button>
+    <button id="mute" type="button">Mute</button>
+    <button id="hang" type="button">End</button>
+  </div>
+</div>
+
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.0.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
   from "https://www.gstatic.com/firebasejs/12.0.0/firebase-auth.js";
-import { initializeFirestore, persistentLocalCache, doc, setDoc, collection, addDoc, query, orderBy, limitToLast, onSnapshot, serverTimestamp }
+import { initializeFirestore, persistentLocalCache, doc, setDoc, updateDoc, collection, addDoc, query, orderBy, limitToLast, onSnapshot, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/12.0.0/firebase-firestore.js";
 
 const app = initializeApp({
@@ -85,7 +107,7 @@ $("login").addEventListener("submit", async e => {
   }
 });
 
-$("logout").addEventListener("click", () => signOut(auth));
+$("logout").addEventListener("click", () => { hangUp(); signOut(auth); });
 
 onAuthStateChanged(auth, user => {
   $("login").hidden = !!user;
@@ -156,9 +178,171 @@ onAuthStateChanged(auth, user => {
   }, err => alert("Seen tick കിട്ടുന്നില്ല: " + err.code)));
 
   refresh = markSeen;
+
+  // വരുന്ന call ശ്രദ്ധിക്കുന്നു
+  const latest = query(collection(db, "calls"), orderBy("created"), limitToLast(1));
+  stops.push(onSnapshot(latest, snap => snap.forEach(d => {
+    const c = d.data();
+    if (!callId && c.status === "ringing" && c.from !== user.uid && Date.now() - c.created < 60000) {
+      incoming(d.id, c);
+    }
+  }), err => alert("Call കിട്ടുന്നില്ല: " + err.code)));
 });
 
 document.addEventListener("visibilitychange", () => refresh());
+
+// ---- Voice / Video call ----
+const ice = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+let callId = null, call = null, pc = null, media = null;
+let callStops = [], timer = null, ring = null;
+
+function show(text, isVideo, isIncoming) {
+  $("status").textContent = text;
+  $("call").hidden = false;
+  $("call").classList.toggle("voice", !isVideo);
+  $("accept").hidden = !isIncoming;
+  $("mute").hidden = isIncoming;
+  $("mute").textContent = "Mute";
+}
+
+function stopRing() {
+  clearInterval(ring);
+  navigator.vibrate?.(0);
+}
+
+function hangUp(tell = true) {
+  if (!callId) return;
+  const id = callId;
+  callId = null;
+  call = null;
+  stopRing();
+  clearTimeout(timer);
+  callStops.forEach(f => f());
+  callStops = [];
+  pc?.close();
+  pc = null;
+  media?.getTracks().forEach(t => t.stop());
+  media = null;
+  $("local").srcObject = $("remote").srcObject = null;
+  $("call").hidden = true;
+  if (tell) updateDoc(doc(db, "calls", id), { status: "ended" }).catch(console.error);
+}
+
+// ക്യാമറ / mic തുറന്ന് connection ഉണ്ടാക്കുന്നു
+async function connect(id, isVideo) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: isVideo });
+  if (callId !== id) { stream.getTracks().forEach(t => t.stop()); return false; }
+  media = stream;
+  $("local").srcObject = stream;
+  pc = new RTCPeerConnection(ice);
+  stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  pc.ontrack = e => { $("remote").srcObject = e.streams[0]; };
+  pc.onicecandidate = e => {
+    if (e.candidate) addDoc(collection(db, "calls", id, "c"),
+      { from: auth.currentUser.uid, c: e.candidate.toJSON() }).catch(console.error);
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc?.connectionState === "connected") {
+      clearTimeout(timer);
+      $("status").textContent = "Connected";
+    }
+    if (pc?.connectionState === "failed") {
+      hangUp();
+      alert("Call connect ആയില്ല. Network പ്രശ്നമാകാം.");
+    }
+  };
+  return true;
+}
+
+function listenCandidates(id) {
+  callStops.push(onSnapshot(collection(db, "calls", id, "c"), snap => {
+    snap.docChanges().forEach(ch => {
+      const x = ch.doc.data();
+      if (ch.type === "added" && x.from !== auth.currentUser.uid) {
+        pc?.addIceCandidate(x.c).catch(console.error);
+      }
+    });
+  }));
+}
+
+function failed(err) {
+  hangUp();
+  alert("Call ആയില്ല: " + (err.name === "NotAllowedError"
+    ? "Camera / Microphone അനുവാദം കൊടുക്കണം" : err.code || err.message));
+}
+
+async function startCall(isVideo) {
+  if (callId) return;
+  const ref = doc(collection(db, "calls"));
+  const id = callId = ref.id;
+  show("വിളിക്കുന്നു...", isVideo, false);
+  try {
+    if (!await connect(id, isVideo)) return;
+    await pc.setLocalDescription(await pc.createOffer());
+    if (callId !== id) return;
+    await setDoc(ref, { from: auth.currentUser.uid, video: isVideo, status: "ringing",
+      created: Date.now(), offer: { type: "offer", sdp: pc.localDescription.sdp } });
+    if (callId !== id) return updateDoc(ref, { status: "ended" });
+    let answered = false;
+    callStops.push(onSnapshot(ref, async snap => {
+      const c = snap.data();
+      if (!c || callId !== id) return;
+      if (c.status === "ended") return hangUp(false);
+      if (c.answer && !answered) {
+        answered = true;
+        $("status").textContent = "Connect ചെയ്യുന്നു...";
+        await pc.setRemoteDescription(c.answer);
+        listenCandidates(id);
+      }
+    }));
+    timer = setTimeout(() => { hangUp(); alert("Call എടുത്തില്ല"); }, 45000);
+  } catch (err) {
+    failed(err);
+  }
+}
+
+function incoming(id, c) {
+  callId = id;
+  call = c;
+  show(c.video ? "🎥 Video call വരുന്നു" : "📞 Voice call വരുന്നു", c.video, true);
+  ring = setInterval(() => navigator.vibrate?.(500), 1500);
+  callStops.push(onSnapshot(doc(db, "calls", id), snap => {
+    if (snap.data()?.status === "ended") hangUp(false);
+  }));
+  timer = setTimeout(() => hangUp(false), 50000);
+}
+
+$("accept").addEventListener("click", async () => {
+  const id = callId, c = call;
+  if (!c) return;
+  stopRing();
+  clearTimeout(timer);
+  $("accept").hidden = true;
+  $("mute").hidden = false;
+  $("status").textContent = "Connect ചെയ്യുന്നു...";
+  try {
+    if (!await connect(id, c.video)) return;
+    await pc.setRemoteDescription(c.offer);
+    await pc.setLocalDescription(await pc.createAnswer());
+    if (callId !== id) return;
+    await updateDoc(doc(db, "calls", id), { status: "answered",
+      answer: { type: "answer", sdp: pc.localDescription.sdp } });
+    listenCandidates(id);
+  } catch (err) {
+    failed(err);
+  }
+});
+
+$("voice").addEventListener("click", () => startCall(false));
+$("video").addEventListener("click", () => startCall(true));
+$("hang").addEventListener("click", () => hangUp());
+$("mute").addEventListener("click", () => {
+  const track = media?.getAudioTracks()[0];
+  if (!track) return;
+  track.enabled = !track.enabled;
+  $("mute").textContent = track.enabled ? "Mute" : "Unmute";
+});
+window.addEventListener("pagehide", () => hangUp());
 
 // Photo ചെറുതാക്കി അയക്കുന്നു
 $("pick").addEventListener("click", () => $("file").click());
